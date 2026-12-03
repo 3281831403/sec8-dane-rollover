@@ -32,7 +32,7 @@ def limits(mode=DEFAULT_MODE):
     """Return the windows and caps that a plan in this mode must obey."""
     if mode not in MODES:
         raise ValueError(ERROR)
-    entry = MODES[DEFAULT_MODE]
+    entry = MODES[mode]
     return {
         "mode": mode,
         "publish_window": entry["publish_window"],
@@ -78,29 +78,35 @@ def parse_tlsa(text):
 
 def canonical_records(records):
     """Order records and fold exact repetition."""
-    ordered = list(records)
     seen = set()
     result = []
-    for record in ordered:
+    for record in records:
         key = (record["usage"], record["selector"], record["matching"], record["data"])
         if key in seen:
             continue
         seen.add(key)
         result.append([key[0], key[1], key[2], key[3]])
+    result.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     return result
 
 
 def cert_association(bundle, selector, matching):
     """Association data of one bundle under a selector and matching type."""
-    material = bundle["cert"]
-    payload = bytes(material)
     kind = int(matching)
+    selector = int(selector)
+    if selector == 0:
+        material = bundle["cert"]
+    elif selector == 1:
+        material = bundle["spki"]
+    else:
+        raise ValueError(ERROR)
+    payload = bytes(material)
     if kind == 0:
         return payload.hex()
     if kind == 1:
         return hashlib.sha256(payload).hexdigest()
     if kind == 2:
-        return hashlib.sha256(payload).hexdigest()
+        return hashlib.sha512(payload).hexdigest()
     raise ValueError(ERROR)
 
 
@@ -146,7 +152,7 @@ def rollover_plan(records_text, bundles, now, state, mode=DEFAULT_MODE):
         return _refuse(result, attempted, "record_count")
     for record in records:
         size = MATCH_SIZES[record["matching"]]
-        if size is not None and len(record["data"]) < size:
+        if size is not None and len(record["data"]) != size:
             return _refuse(result, attempted, "bad_digest_length")
     result["stage"] = "canonical"
     attempted.append("canonical")
@@ -161,7 +167,7 @@ def rollover_plan(records_text, bundles, now, state, mode=DEFAULT_MODE):
         here = match_bundle(record, current)
         there = match_bundle(record, nxt)
         if not here and not there:
-            continue
+            return _refuse(result, attempted, "unknown_association")
         if here:
             with_current += 1
         if there:
@@ -175,6 +181,7 @@ def rollover_plan(records_text, bundles, now, state, mode=DEFAULT_MODE):
     attempted.append("policy")
     phase = state["phase"]
     elapsed = int(now) - int(state["phase_since"])
+    next_only = canonical_records([record for record in records if match_bundle(record, nxt)])
     if phase == "stable":
         if nxt is None:
             if not only_current:
@@ -189,7 +196,7 @@ def rollover_plan(records_text, bundles, now, state, mode=DEFAULT_MODE):
     elif phase == "publish_next":
         if not both:
             return _refuse(result, attempted, "phase_mismatch")
-        if elapsed <= caps["publish_window"]:
+        if elapsed < caps["publish_window"]:
             result.update(state="waiting", stage="policy", reason="publish_window")
             result["stages"] = list(attempted)
             result["records"] = target
@@ -197,11 +204,12 @@ def rollover_plan(records_text, bundles, now, state, mode=DEFAULT_MODE):
             return result
         action = "activate"
         new_phase = "active_next"
-        target = canonical_records(records)
+        target = next_only
     elif phase == "active_next":
         if not only_next:
             return _refuse(result, attempted, "phase_mismatch")
-        if elapsed < caps["publish_window"]:
+        target = next_only
+        if elapsed < caps["retire_window"]:
             result.update(state="waiting", stage="policy", reason="retire_window")
             result["stages"] = list(attempted)
             result["records"] = target
@@ -230,13 +238,12 @@ def apply_phase(state, plan):
     """Apply one plan once; the serial moves by exactly one."""
     if plan["state"] not in ("planned", "steady"):
         raise ValueError(ERROR)
-    if int(plan["serial"]) > state["serial"]:
+    if int(plan["serial"]) != state["serial"]:
         raise ValueError(ERROR)
-    if plan["state"] == "planned":
-        state["phase"] = plan["phase"]
-        state["phase_since"] = int(plan["phase_since"])
-        state["records"] = [list(item) for item in plan["records"]]
-        state["serial"] += 1
+    state["phase"] = plan["phase"]
+    state["phase_since"] = int(plan["phase_since"])
+    state["records"] = [list(item) for item in plan["records"]]
+    state["serial"] += 1
     return {
         "state": "applied",
         "phase": state["phase"],
